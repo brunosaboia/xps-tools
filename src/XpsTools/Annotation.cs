@@ -8,7 +8,8 @@ namespace Std.XpsTools
 	public string Text { get; set; } = string.Empty;
 
 	/// <summary>
-	/// Indicates the page number this annotation should be applied to.
+	/// Indicates the page number this annotation should be applied to,
+	/// starting at 0 for the first page.
 	/// <c>PageNumber</c> is optional, and if not specified
 	/// the annotation will be applied to every page in the document.
 	/// </summary>
@@ -81,7 +82,9 @@ namespace Std.XpsTools
 	/// the annotation text.
 	///
 	/// <c>FontName</c> is optional. If not provided
-	/// the default is Arial.
+	/// or not embedded in the document, the default is the
+	/// first font used on the page. Another font is used if
+	/// the chosen one lacks some of the characters in <c>Text</c>.
 	/// </summary>
 	public string? FontName { get; set; }
 

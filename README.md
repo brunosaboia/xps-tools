@@ -5,9 +5,22 @@ This tool tries to make it easy to write annotations to an existing [XPS file](h
 
 ## .NET 10
 This version targets .NET 10 and runs cross-platform by updating XPS page markup directly.
-Fonts for annotations are selected from fonts already embedded in the XPS package.
-When `FontName` is provided, the editor uses SixLabors.Fonts to match it to an
-embedded font and falls back to the page's default font when no match is found.
+
+```
+dotnet run --project src/Annotator -- source.xps output.xps [fallback-font.ttf]
+dotnet test
+```
+
+## Fonts
+Annotations use fonts already embedded in the XPS package, including obfuscated
+ones (`.odttf`). `FontName` is matched against them, and the first font used on the
+page is the default.
+
+Embedded fonts often contain only the characters the document already uses. If the
+chosen font lacks some of an annotation's characters, another embedded font that has
+them all is used instead. If there is none, `XpsEditor.FallbackFontPath` can name a
+font file to embed (check that its license allows this). Otherwise the annotation is
+still written, and the problem is listed in `XpsEditor.Warnings`.
 
 # License
-This project is licensed  under the [MIT License](http://opensource.org/licenses/mit-license.php).
+This project is licensed under the [MIT License](LICENSE).

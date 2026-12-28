@@ -1,0 +1,251 @@
+using System.IO.Compression;
+using System.Xml.Linq;
+using Std.XpsTools;
+
+namespace XpsTools.Tests
+{
+	public sealed class XpsEditorTests : IDisposable
+	{
+		private const string Page1 = "Documents/1/Pages/1.fpage";
+		private const string Page2 = "Documents/1/Pages/2.fpage";
+		private const string WingdingsPart = "Resources/Fonts/font_5.ttf"; //only contains "q"
+		private const string ArialPart = "Resources/Fonts/font_3.ttf";
+		private const string NameGlyphs =
+			"<Glyphs UnicodeString=\"Name\" OriginX=\"10\" OriginY=\"10\" FontUri=\"/fonts/a.ttf\" FontRenderingEmSize=\"10\"/>";
+		private static readonly XNamespace Xps = "http://schemas.microsoft.com/xps/2005/06";
+		private static readonly string Sample = Path.Combine(AppContext.BaseDirectory, "Office2007_EUROTEST.xps");
+
+		private readonly string _dir = Directory.CreateTempSubdirectory("xps-tools-tests").FullName;
+		private string Source => Path.Combine(_dir, "source.xps");
+		private string Output => Path.Combine(_dir, "output.xps");
+
+		public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+		[Fact]
+		public void AnnotatesEveryPageOfTheSample()
+		{
+			Assert.Equal(2, new XpsEditor([Absolute("test")]).ApplyAnnotations(Sample, Output));
+
+			Assert.Equal("test", Assert.Single(Added(Page1)).Attribute("UnicodeString")!.Value);
+			Assert.Single(Added(Page2));
+		}
+
+		[Fact]
+		public void PageNumbersStartAtZero()
+		{
+			var annotation = Absolute("test");
+			annotation.PageNumber = 1;
+
+			Assert.Equal(1, new XpsEditor([annotation]).ApplyAnnotations(Sample, Output));
+
+			Assert.Empty(Added(Page1));
+			Assert.Single(Added(Page2));
+		}
+
+		[Theory]
+		[InlineData("Documents/1/FixedDoc.fdoc", "Pages/1.fpage")]
+		[InlineData("/Documents/1/FixedDoc.fdoc", "/Documents/1/Pages/1.fpage")]
+		[InlineData("./Documents/1/FixedDoc.fdoc", "../1/Pages/1.fpage")]
+		[InlineData("/documents/1/fixeddoc.fdoc", "pages/1.FPAGE")]
+		public void ResolvesPartReferences(string document, string page)
+		{
+			CreatePackage(NameGlyphs, document: document, page: page);
+
+			Assert.Equal(1, new XpsEditor([Absolute("test")]).ApplyAnnotations(Source, Output));
+		}
+
+		[Fact]
+		public void MissingDocumentIsReportedAndExistingOutputIsKept()
+		{
+			CreatePackage(NameGlyphs, document: "/missing.fdoc");
+			File.WriteAllText(Output, "previous");
+
+			Assert.Throws<InvalidOperationException>(() =>
+				new XpsEditor([Absolute("test")]).ApplyAnnotations(Source, Output));
+
+			Assert.Equal("previous", File.ReadAllText(Output));
+		}
+
+		[Fact]
+		public void CanAnnotateAFileInPlace()
+		{
+			File.Copy(Sample, Output);
+
+			Assert.Equal(2, new XpsEditor([Absolute("test")]).ApplyAnnotations(Output, Output));
+
+			Assert.Single(Added(Page1));
+			Assert.Equal([Output], Directory.GetFiles(_dir));
+		}
+
+		[Fact]
+		public void AppliesNestedTransformsFromTheInsideOut()
+		{
+			CreatePackage("<Canvas RenderTransform=\"2,0,0,2,0,0\"><Canvas RenderTransform=\"1,0,0,1,50,0\">" +
+				NameGlyphs + "</Canvas></Canvas>");
+			var annotation = new Annotation
+			{
+				PositionMethod = PositioningMethod.LabelRelative,
+				AnchorLabel = "Name",
+				Text = "test",
+				TextSize = 15
+			};
+
+			new XpsEditor([annotation]).ApplyAnnotations(Source, Output);
+
+			var glyphs = Assert.Single(Added(Page1));
+			Assert.Equal("120", glyphs.Attribute("OriginX")!.Value);
+			Assert.Equal("5", glyphs.Attribute("OriginY")!.Value);
+		}
+
+		[Fact]
+		public void AbsoluteAnnotationIgnoresEmptyTextOnThePage()
+		{
+			CreatePackage(NameGlyphs.Replace("Name", ""));
+
+			new XpsEditor([Absolute("test")]).ApplyAnnotations(Source, Output);
+
+			Assert.Single(Added(Page1));
+		}
+
+		[Fact]
+		public void FindsObfuscatedFontsByNameInAnyFolder()
+		{
+			const string name = "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0";
+			var font = SampleFont(ArialPart);
+			var key = Convert.FromHexString(name.Replace("-", "")).Reverse().ToArray();
+			for (var i = 0; i < 32; i++)
+			{
+				font[i] ^= key[i % 16];
+			}
+			var part = $"Documents/1/Resources/Fonts/{name}.odttf";
+			CreatePackage(NameGlyphs, fonts: new() { ["fonts/a.ttf"] = SampleFont(WingdingsPart), [part] = font });
+			var annotation = Absolute("test");
+			annotation.FontName = "arial";
+
+			var editor = new XpsEditor([annotation]);
+			editor.ApplyAnnotations(Source, Output);
+
+			Assert.Equal("/" + part, Assert.Single(Added(Page1)).Attribute("FontUri")!.Value);
+			Assert.Empty(editor.Warnings);
+		}
+
+		[Fact]
+		public void UsesAnotherEmbeddedFontWhenCharactersAreMissing()
+		{
+			CreatePackage(NameGlyphs, fonts: new()
+			{
+				["fonts/a.ttf"] = SampleFont(WingdingsPart),
+				["fonts/b.ttf"] = SampleFont(ArialPart)
+			});
+
+			var editor = new XpsEditor([Absolute("test")]);
+			editor.ApplyAnnotations(Source, Output);
+
+			Assert.Equal("/fonts/b.ttf", Assert.Single(Added(Page1)).Attribute("FontUri")!.Value);
+			Assert.Equal(["/fonts/b.ttf"], FontRelationships());
+			Assert.Empty(editor.Warnings);
+		}
+
+		[Fact]
+		public void WarnsWhenNoFontHasTheCharacters()
+		{
+			CreatePackage(NameGlyphs, fonts: new() { ["fonts/a.ttf"] = SampleFont(WingdingsPart) });
+
+			var editor = new XpsEditor([Absolute("quiz")]);
+			editor.ApplyAnnotations(Source, Output);
+
+			Assert.Equal("/fonts/a.ttf", Assert.Single(Added(Page1)).Attribute("FontUri")!.Value);
+			Assert.Contains("missing from Wingdings: uiz", Assert.Single(editor.Warnings));
+		}
+
+		[Fact]
+		public void EmbedsTheFallbackFontOnlyWhenNeeded()
+		{
+			CreatePackage(NameGlyphs, fonts: new() { ["fonts/a.ttf"] = SampleFont(WingdingsPart) });
+			var fallback = Path.Combine(_dir, "fallback.ttf");
+			File.WriteAllBytes(fallback, SampleFont(ArialPart));
+
+			var editor = new XpsEditor([Absolute("test")]) { FallbackFontPath = fallback };
+			editor.ApplyAnnotations(Source, Output);
+
+			var uri = Assert.Single(Added(Page1)).Attribute("FontUri")!.Value;
+			Assert.Equal(SampleFont(ArialPart), Read(Output, uri.TrimStart('/')));
+			Assert.Equal([uri], FontRelationships());
+			Assert.Contains(Load("[Content_Types].xml").Root!.Elements(), e => e.Attribute("PartName")?.Value == uri);
+			Assert.Empty(editor.Warnings);
+
+			new XpsEditor([Absolute("q")]) { FallbackFontPath = fallback }.ApplyAnnotations(Source, Output);
+			using var archive = ZipFile.OpenRead(Output);
+			Assert.Single(archive.Entries, e => e.FullName.EndsWith(".ttf"));
+		}
+
+		[Theory]
+		[InlineData(true, "/Resources/Fonts/font_1.ttf")]
+		[InlineData(false, "/Resources/Fonts/font_3.ttf")]
+		public void UsesTheRealBoldFaceWithoutSimulatingIt(bool bold, string expectedFont)
+		{
+			var annotation = Absolute("test");
+			annotation.FontName = "Arial";
+			annotation.FontWeight = bold ? FontWeight.Bold : null;
+
+			new XpsEditor([annotation]).ApplyAnnotations(Sample, Output);
+
+			var glyphs = Assert.Single(Added(Page1));
+			Assert.Equal(expectedFont, glyphs.Attribute("FontUri")!.Value);
+			Assert.Null(glyphs.Attribute("StyleSimulations"));
+		}
+
+		private static Annotation Absolute(string text) => new()
+		{
+			PositionMethod = PositioningMethod.Absolute,
+			Position = new Point(100, 100),
+			Text = text,
+			TextSize = 15
+		};
+
+		private void CreatePackage(
+			string body,
+			string document = "/Documents/1/FixedDoc.fdoc",
+			string page = "Pages/1.fpage",
+			Dictionary<string, byte[]>? fonts = null)
+		{
+			using var archive = ZipFile.Open(Source, ZipArchiveMode.Create);
+			Write("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
+			Write("FixedDocSeq.fdseq", $"<FixedDocumentSequence xmlns=\"{Xps}\"><DocumentReference Source=\"{document}\"/></FixedDocumentSequence>");
+			Write("Documents/1/FixedDoc.fdoc", $"<FixedDocument xmlns=\"{Xps}\"><PageContent Source=\"{page}\"/></FixedDocument>");
+			Write(Page1, $"<FixedPage xmlns=\"{Xps}\">{body}</FixedPage>");
+			foreach (var font in fonts ?? [])
+			{
+				using var stream = archive.CreateEntry(font.Key).Open();
+				stream.Write(font.Value);
+			}
+
+			void Write(string name, string content)
+			{
+				using var writer = new StreamWriter(archive.CreateEntry(name).Open());
+				writer.Write(content);
+			}
+		}
+
+		private static byte[] SampleFont(string part) => Read(Sample, part);
+
+		private static byte[] Read(string package, string part)
+		{
+			using var archive = ZipFile.OpenRead(package);
+			using var stream = archive.GetEntry(part)!.Open();
+			using var buffer = new MemoryStream();
+			stream.CopyTo(buffer);
+			return buffer.ToArray();
+		}
+
+		private XDocument Load(string part) => XDocument.Load(new MemoryStream(Read(Output, part)));
+
+		private List<XElement> Added(string page) => Load(page).Root!.Elements(Xps + "Canvas")
+			.Where(c => c.Attribute("Name")?.Value == "_Annotations_")
+			.Elements(Xps + "Glyphs")
+			.ToList();
+
+		private IEnumerable<string> FontRelationships() => Load("Documents/1/Pages/_rels/1.fpage.rels").Root!.Elements()
+			.Select(r => r.Attribute("Target")!.Value);
+	}
+}

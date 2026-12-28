@@ -8,7 +8,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
-using SixLabors.Fonts;
 
 namespace Std.XpsTools
 {
@@ -79,7 +78,27 @@ namespace Std.XpsTools
 		private readonly HashSet<int> _annotatedPages = new HashSet<int>();
 		private static readonly AnnotationData[] EmptyAnnotations = Array.Empty<AnnotationData>();
 		private const string AnnotationCanvasName = "_Annotations_";
+		private const string ContentTypesPartName = "[Content_Types].xml";
+		private const string RequiredResourceType = "http://schemas.microsoft.com/xps/2005/06/required-resource";
+		private const string FontContentType = "application/vnd.ms-opentype";
+		private static readonly string[] FontExtensions = { ".ttf", ".otf", ".ttc", ".odttf" };
 		private static readonly XNamespace XpsNamespace = "http://schemas.microsoft.com/xps/2005/06";
+		private static readonly XNamespace RelationshipsNamespace = "http://schemas.openxmlformats.org/package/2006/relationships";
+		private static readonly XNamespace ContentTypesNamespace = "http://schemas.openxmlformats.org/package/2006/content-types";
+		private readonly List<string> _warnings = new List<string>();
+
+		/// <summary>
+		/// Optional path of a .ttf or .otf file to embed in the output when no font
+		/// already in the package contains all the characters of an annotation.
+		/// The font's license must allow embedding.
+		/// </summary>
+		public string? FallbackFontPath { get; set; }
+
+		/// <summary>
+		/// Problems found by the last call to <c>ApplyAnnotations</c> that did not
+		/// prevent it from completing, such as characters missing from the fonts.
+		/// </summary>
+		public IReadOnlyList<string> Warnings => _warnings;
 
 		public XpsEditor(List<Annotation> annotations)
 		{
@@ -115,44 +134,64 @@ namespace Std.XpsTools
 			ValidatePath(sourcePath, nameof(sourcePath), mustExist: true);
 			ValidatePath(outputPath, nameof(outputPath));
 
+			//the output is only replaced once everything has been written, so it
+			//may be the same file as the source and survives a failure
 			var tempPath = outputPath + ".temp";
-			if (File.Exists(outputPath))
-			{
-				File.Delete(outputPath);
-			}
 			if (File.Exists(tempPath))
 			{
 				File.Delete(tempPath);
 			}
 
 			_annotatedPages.Clear();
+			_warnings.Clear();
 
 			var succeeded = false;
 			try
 			{
 				using var sourceArchive = ZipFile.OpenRead(sourcePath);
 				var pages = GetPages(sourceArchive);
-				var pageIndexByPath = pages.ToDictionary(p => p.PartName, p => p.Index, StringComparer.Ordinal);
-				var packageFonts = GetPackageFontUris(sourceArchive);
-				var fontMap = BuildFontNameMap(sourceArchive);
+				var packageFonts = GetPackageFonts(sourceArchive);
+				var fallbackFont = LoadFallbackFont(out var fallbackFontData);
+
+				var updatedParts = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+				foreach (var page in pages.Where(p => HasAnnotationsForPage(p.Index)))
+				{
+					var entry = FindEntry(sourceArchive, page.PartName) ??
+						throw new InvalidOperationException($"Page {page.PartName} was not found in the XPS package.");
+					var usedFonts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+					var updated = ApplyAnnotationsToPage(entry, page.Index, packageFonts, fallbackFont, usedFonts, out var modified);
+					if (!modified)
+					{
+						continue;
+					}
+
+					updatedParts[page.PartName] = updated;
+					_annotatedPages.Add(page.Index);
+					AddFontRelationships(sourceArchive, page.PartName, usedFonts, updatedParts);
+
+					if (fallbackFont != null && usedFonts.Contains(fallbackFont.PartName) &&
+						!updatedParts.ContainsKey(fallbackFont.PartName))
+					{
+						updatedParts[fallbackFont.PartName] = fallbackFontData;
+						AddFontContentType(sourceArchive, fallbackFont.PartName, updatedParts);
+					}
+				}
 
 				using var outputArchive = ZipFile.Open(tempPath, ZipArchiveMode.Create);
 				foreach (var entry in sourceArchive.Entries)
 				{
-					if (pageIndexByPath.TryGetValue(entry.FullName, out var pageIndex) &&
-						HasAnnotationsForPage(pageIndex))
+					if (updatedParts.Remove(entry.FullName, out var content))
 					{
-						var updated = ApplyAnnotationsToPage(entry, pageIndex, packageFonts, fontMap, out var modified);
-						WriteEntry(outputArchive, entry.FullName, updated, entry.LastWriteTime);
-						if (modified)
-						{
-							_annotatedPages.Add(pageIndex);
-						}
+						WriteEntry(outputArchive, entry.FullName, content, entry.LastWriteTime);
 					}
 					else
 					{
 						CopyEntry(entry, outputArchive);
 					}
+				}
+				foreach (var added in updatedParts)
+				{
+					WriteEntry(outputArchive, added.Key, added.Value, DateTimeOffset.Now);
 				}
 
 				succeeded = true;
@@ -183,14 +222,12 @@ namespace Std.XpsTools
 		private byte[] ApplyAnnotationsToPage(
 			ZipArchiveEntry entry,
 			int pageIndex,
-			List<string> packageFonts,
-			Dictionary<string, string> fontMap,
+			List<PackageFont> packageFonts,
+			PackageFont? fallbackFont,
+			HashSet<string> usedFonts,
 			out bool modified)
 		{
-			using var sourceStream = entry.Open();
-			using var buffer = new MemoryStream();
-			sourceStream.CopyTo(buffer);
-			var bytes = buffer.ToArray();
+			var bytes = ReadEntry(entry);
 
 			var annotations = GetAnnotationsForPage(pageIndex);
 			if (annotations.Length == 0)
@@ -199,9 +236,7 @@ namespace Std.XpsTools
 				return bytes;
 			}
 
-			var encodingInfo = DetectEncoding(bytes);
-			using var xmlStream = new MemoryStream(bytes);
-			var doc = XDocument.Load(xmlStream, LoadOptions.PreserveWhitespace);
+			var doc = LoadXml(bytes);
 			var fixedPage = doc.Root;
 			if (fixedPage == null)
 			{
@@ -210,7 +245,7 @@ namespace Std.XpsTools
 			}
 
 			var glyphs = ExtractGlyphs(fixedPage, Matrix.Identity).ToArray();
-			var defaultFontUri = GetDefaultFontUri(glyphs, packageFonts);
+			var pageFontUri = glyphs.Select(g => g.FontUri).FirstOrDefault(uri => !string.IsNullOrWhiteSpace(uri));
 			var defaultFontSize = glyphs.Select(g => g.FontSize).FirstOrDefault(size => size.HasValue) ?? 12d;
 
 			var addedGlyphs = new List<XElement>();
@@ -220,9 +255,18 @@ namespace Std.XpsTools
 					? annotation.Annotation.TextSize
 					: defaultFontSize;
 
-				foreach (var location in CalculateAnnotationLocations(glyphs, annotation, fontSize))
+				var locations = CalculateAnnotationLocations(glyphs, annotation, fontSize).ToArray();
+				if (locations.Length == 0)
 				{
-					addedGlyphs.Add(CreateGlyphElement(annotation, location, defaultFontUri, fontSize, fontMap));
+					continue;
+				}
+
+				var fontUri = ChooseFont(annotation.Annotation, entry.FullName, pageIndex, pageFontUri,
+					packageFonts, fallbackFont, out var font);
+				usedFonts.Add(ResolvePartName(entry.FullName, fontUri));
+				foreach (var location in locations)
+				{
+					addedGlyphs.Add(CreateGlyphElement(annotation, location, fontUri, font, fontSize));
 				}
 			}
 
@@ -240,19 +284,8 @@ namespace Std.XpsTools
 			}
 			fixedPage.Add(canvas);
 
-			using var outputStream = new MemoryStream();
-			var writerSettings = new XmlWriterSettings
-			{
-				Encoding = encodingInfo.Encoding,
-				Indent = false,
-				OmitXmlDeclaration = doc.Declaration == null
-			};
-			using (var writer = XmlWriter.Create(outputStream, writerSettings))
-			{
-				doc.Save(writer);
-			}
 			modified = true;
-			return outputStream.ToArray();
+			return SaveXml(doc, bytes);
 		}
 
 		private AnnotationData[] GetAnnotationsForPage(int pageNumber)
@@ -270,7 +303,7 @@ namespace Std.XpsTools
 
 		private static IEnumerable<GlyphInfo> ExtractGlyphs(XElement element, Matrix inheritedTransform)
 		{
-			var currentTransform = Matrix.Multiply(inheritedTransform, GetRenderTransform(element));
+			var currentTransform = Matrix.Multiply(GetRenderTransform(element), inheritedTransform);
 
 			if (element.Name == XpsNamespace + "Glyphs")
 			{
@@ -384,6 +417,7 @@ namespace Std.XpsTools
 			if (annotation.Annotation.PositionMethod == PositioningMethod.Absolute)
 			{
 				yield return annotation.Annotation.Position;
+				yield break;
 			}
 
 			IEnumerable<GlyphInfo> matches;
@@ -418,11 +452,10 @@ namespace Std.XpsTools
 		private XElement CreateGlyphElement(
 			AnnotationData annotation,
 			Point position,
-			string defaultFontUri,
-			double fontSize,
-			Dictionary<string, string> fontMap)
+			string fontUri,
+			PackageFont? font,
+			double fontSize)
 		{
-			var fontUri = ResolveFontUri(annotation.Annotation.FontName, defaultFontUri, fontMap);
 			var glyph = new XElement(XpsNamespace + "Glyphs",
 				new XAttribute("UnicodeString", annotation.Annotation.Text ?? string.Empty),
 				new XAttribute("OriginX", FormatDouble(position.X)),
@@ -433,7 +466,7 @@ namespace Std.XpsTools
 			var color = annotation.Annotation.ForegroundColor ?? Colors.Black;
 			glyph.SetAttributeValue("Fill", color.ToXpsHex());
 
-			var style = GetStyleSimulations(annotation.Annotation.FontWeight, annotation.Annotation.IsItalic);
+			var style = GetStyleSimulations(annotation.Annotation, font);
 			if (!string.IsNullOrEmpty(style))
 			{
 				glyph.SetAttributeValue("StyleSimulations", style);
@@ -450,19 +483,87 @@ namespace Std.XpsTools
 			return glyph;
 		}
 
-		private static string ResolveFontUri(string? fontName, string defaultFontUri, Dictionary<string, string> fontMap)
+		/// <summary>
+		/// Picks the font for an annotation: the requested family, then the page's own font,
+		/// then any other font in the package, then the fallback font. The first one
+		/// containing every character of the text wins.
+		/// </summary>
+		private string ChooseFont(
+			Annotation annotation,
+			string pagePartName,
+			int pageIndex,
+			string? pageFontUri,
+			List<PackageFont> packageFonts,
+			PackageFont? fallbackFont,
+			out PackageFont? font)
 		{
-			if (!string.IsNullOrWhiteSpace(fontName) && fontMap.TryGetValue(fontName, out var mapped))
+			var text = annotation.Text ?? string.Empty;
+			var byStyle = packageFonts.OrderBy(f => GetStyleMismatch(annotation, f)).ToList();
+			var requested = string.IsNullOrWhiteSpace(annotation.FontName)
+				? new List<PackageFont>()
+				: byStyle.Where(f => string.Equals(f.FamilyName, annotation.FontName, StringComparison.OrdinalIgnoreCase)).ToList();
+
+			PackageFont? pageFont = null;
+			if (pageFontUri != null)
 			{
-				return mapped;
+				var pageFontPart = ResolvePartName(pagePartName, pageFontUri);
+				pageFont = packageFonts.FirstOrDefault(f =>
+					string.Equals(f.PartName, pageFontPart, StringComparison.OrdinalIgnoreCase));
 			}
 
-			return defaultFontUri;
+			var candidates = new List<PackageFont>(requested);
+			if (pageFont != null)
+			{
+				candidates.Add(pageFont);
+			}
+			candidates.AddRange(byStyle);
+			if (fallbackFont != null)
+			{
+				candidates.Add(fallbackFont);
+			}
+
+			font = candidates.FirstOrDefault(f => f.Covers(text));
+			if (font == null)
+			{
+				font = requested.FirstOrDefault() ?? pageFont;
+				if (font == null && pageFontUri == null)
+				{
+					font = packageFonts.FirstOrDefault() ?? fallbackFont ??
+						throw new InvalidOperationException("No font resources were found in the XPS package.");
+				}
+				AddFontWarning(text, pageIndex, font);
+			}
+
+			return font == null || font == pageFont ? pageFontUri! : font.Uri;
 		}
 
-		private static string? GetStyleSimulations(FontWeight? fontWeight, bool isItalic)
+		private void AddFontWarning(string text, int pageIndex, PackageFont? font)
 		{
-			var bold = fontWeight == FontWeight.Bold;
+			var problem = "its font could not be read to check which characters it contains";
+			if (font != null && font.IsReadable)
+			{
+				var missing = text.EnumerateRunes().Where(r => !font.HasCharacter(r)).Distinct();
+				problem = $"no available font contains all its characters (missing from {font.FamilyName}: {string.Concat(missing)})";
+			}
+			_warnings.Add($"Page {pageIndex}: annotation \"{text}\" may not display correctly; {problem}.");
+		}
+
+		/// <summary>
+		/// Missing bold or italic can be simulated, but unwanted
+		/// bold or italic cannot be removed, so it ranks worse.
+		/// </summary>
+		private static int GetStyleMismatch(Annotation annotation, PackageFont font)
+		{
+			return Compare(annotation.FontWeight == FontWeight.Bold, font.IsBold) +
+				Compare(annotation.IsItalic, font.IsItalic);
+
+			static int Compare(bool wanted, bool actual) => wanted == actual ? 0 : actual ? 3 : 1;
+		}
+
+		private static string? GetStyleSimulations(Annotation annotation, PackageFont? font)
+		{
+			var bold = annotation.FontWeight == FontWeight.Bold && font?.IsBold != true;
+			var isItalic = annotation.IsItalic && font?.IsItalic != true;
 			if (bold && isItalic)
 			{
 				return "BoldItalicSimulation";
@@ -478,63 +579,87 @@ namespace Std.XpsTools
 			return null;
 		}
 
-		private static string GetDefaultFontUri(GlyphInfo[] glyphs, List<string> packageFonts)
-		{
-			var fromPage = glyphs.Select(g => g.FontUri).FirstOrDefault(uri => !string.IsNullOrWhiteSpace(uri));
-			if (!string.IsNullOrWhiteSpace(fromPage))
-			{
-				return fromPage!;
-			}
-
-			var fromPackage = packageFonts.FirstOrDefault();
-			if (!string.IsNullOrWhiteSpace(fromPackage))
-			{
-				return fromPackage;
-			}
-
-			throw new InvalidOperationException("No font resources were found in the XPS package.");
-		}
-
-		private static List<string> GetPackageFontUris(ZipArchive archive)
+		private static List<PackageFont> GetPackageFonts(ZipArchive archive)
 		{
 			return archive.Entries
-				.Where(e => e.FullName.StartsWith("Resources/Fonts/", StringComparison.OrdinalIgnoreCase))
-				.Select(e => "/" + e.FullName)
+				.Where(e => FontExtensions.Contains(Path.GetExtension(e.FullName), StringComparer.OrdinalIgnoreCase))
+				.Select(e => new PackageFont(e.FullName, ReadEntry(e)))
 				.ToList();
 		}
 
-		private static Dictionary<string, string> BuildFontNameMap(ZipArchive archive)
+		private PackageFont? LoadFallbackFont(out byte[] data)
 		{
-			var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-			var collection = new FontCollection();
-			foreach (var entry in archive.Entries.Where(e =>
-				e.FullName.StartsWith("Resources/Fonts/", StringComparison.OrdinalIgnoreCase)))
+			data = Array.Empty<byte>();
+			if (string.IsNullOrWhiteSpace(FallbackFontPath))
 			{
-				try
-				{
-					using var stream = entry.Open();
-					using var buffer = new MemoryStream();
-					stream.CopyTo(buffer);
-					buffer.Position = 0;
-
-					var family = collection.Add(buffer);
-					if (!map.ContainsKey(family.Name))
-					{
-						map[family.Name] = "/" + entry.FullName;
-					}
-				}
-				catch
-				{
-					//best-effort font inspection; ignore unparseable or obfuscated fonts
-				}
+				return null;
 			}
 
-			return map;
+			data = File.ReadAllBytes(FallbackFontPath);
+			var extension = Path.GetExtension(FallbackFontPath).ToLowerInvariant();
+			var font = new PackageFont($"Resources/Fonts/{Guid.NewGuid()}{extension}", data);
+			if ((extension != ".ttf" && extension != ".otf") || !font.IsReadable)
+			{
+				throw new InvalidOperationException($"{FallbackFontPath} is not a usable .ttf or .otf font.");
+			}
+			return font;
+		}
+
+		/// <summary>
+		/// XPS requires each page to declare the fonts it uses as relationships.
+		/// </summary>
+		private static void AddFontRelationships(
+			ZipArchive archive,
+			string pagePartName,
+			IEnumerable<string> fontPartNames,
+			Dictionary<string, byte[]> updatedParts)
+		{
+			var directory = GetDirectoryName(pagePartName);
+			var fileName = pagePartName.Substring(pagePartName.LastIndexOf('/') + 1);
+			var relsPartName = (directory.Length == 0 ? string.Empty : directory + "/") + $"_rels/{fileName}.rels";
+
+			var entry = FindEntry(archive, relsPartName);
+			var original = entry == null ? Array.Empty<byte>() : ReadEntry(entry);
+			var doc = entry == null
+				? new XDocument(new XDeclaration("1.0", "utf-8", null), new XElement(RelationshipsNamespace + "Relationships"))
+				: LoadXml(original);
+
+			var declared = doc.Root!.Elements(RelationshipsNamespace + "Relationship")
+				.Where(r => r.Attribute("Type")?.Value == RequiredResourceType)
+				.Select(r => ResolvePartName(pagePartName, r.Attribute("Target")?.Value ?? string.Empty))
+				.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+			var missing = fontPartNames.Where(f => !declared.Contains(f)).ToList();
+			if (missing.Count == 0)
+			{
+				return;
+			}
+
+			foreach (var font in missing)
+			{
+				doc.Root.Add(new XElement(RelationshipsNamespace + "Relationship",
+					new XAttribute("Id", $"R{Guid.NewGuid():N}"),
+					new XAttribute("Type", RequiredResourceType),
+					new XAttribute("Target", "/" + font)));
+			}
+			updatedParts[entry?.FullName ?? relsPartName] = SaveXml(doc, original);
+		}
+
+		private static void AddFontContentType(ZipArchive archive, string fontPartName, Dictionary<string, byte[]> updatedParts)
+		{
+			var entry = FindEntry(archive, ContentTypesPartName) ??
+				throw new InvalidOperationException($"{ContentTypesPartName} was not found in the XPS package.");
+			var original = ReadEntry(entry);
+			var doc = LoadXml(original);
+			doc.Root!.Add(new XElement(ContentTypesNamespace + "Override",
+				new XAttribute("PartName", "/" + fontPartName),
+				new XAttribute("ContentType", FontContentType)));
+			updatedParts[entry.FullName] = SaveXml(doc, original);
 		}
 
 		private static List<PageInfo> GetPages(ZipArchive archive)
 		{
-			var fixedDocSeqEntry = archive.GetEntry("FixedDocSeq.fdseq");
+			var fixedDocSeqEntry = FindEntry(archive, "FixedDocSeq.fdseq");
 			if (fixedDocSeqEntry == null)
 			{
 				throw new InvalidOperationException("FixedDocSeq.fdseq was not found in the XPS package.");
@@ -548,22 +673,19 @@ namespace Std.XpsTools
 			var index = 0;
 			foreach (var docRef in documentRefs)
 			{
-				var docPath = docRef.Attribute("Source")?.Value;
-				if (string.IsNullOrWhiteSpace(docPath))
+				var docSource = docRef.Attribute("Source")?.Value;
+				if (string.IsNullOrWhiteSpace(docSource))
 				{
 					continue;
 				}
 
-				var docEntry = archive.GetEntry(docPath);
-				if (docEntry == null)
-				{
-					continue;
-				}
+				var docPath = ResolvePartName(fixedDocSeqEntry.FullName, docSource);
+				var docEntry = FindEntry(archive, docPath) ??
+					throw new InvalidOperationException($"Document {docPath} was not found in the XPS package.");
 
 				using var docStream = docEntry.Open();
 				var doc = XDocument.Load(docStream, LoadOptions.PreserveWhitespace);
 				var pageContents = doc.Root?.Elements(XpsNamespace + "PageContent") ?? Enumerable.Empty<XElement>();
-				var basePath = GetDirectoryName(docPath);
 
 				foreach (var pageContent in pageContents)
 				{
@@ -573,7 +695,7 @@ namespace Std.XpsTools
 						continue;
 					}
 
-					var pagePath = CombineXpsPath(basePath, pageSource);
+					var pagePath = ResolvePartName(docPath, pageSource);
 					pages.Add(new PageInfo(pagePath, index));
 					index++;
 				}
@@ -592,15 +714,72 @@ namespace Std.XpsTools
 			return path.Substring(0, lastSlash);
 		}
 
-		private static string CombineXpsPath(string basePath, string relativePath)
+		/// <summary>
+		/// Resolves a reference found in a part to the name of the zip entry it refers to.
+		/// References starting with '/' are relative to the package root, others to the part.
+		/// </summary>
+		private static string ResolvePartName(string sourcePartName, string reference)
 		{
-			var trimmedBase = basePath?.TrimEnd('/') ?? string.Empty;
-			var trimmedRelative = relativePath?.TrimStart('/') ?? string.Empty;
-			if (string.IsNullOrEmpty(trimmedBase))
+			var path = reference.Split('#')[0];
+			var segments = new List<string>();
+			if (!path.StartsWith('/'))
 			{
-				return trimmedRelative;
+				segments.AddRange(GetDirectoryName(sourcePartName).Split('/', StringSplitOptions.RemoveEmptyEntries));
 			}
-			return $"{trimmedBase}/{trimmedRelative}";
+
+			foreach (var segment in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
+			{
+				if (segment == "..")
+				{
+					if (segments.Count > 0)
+					{
+						segments.RemoveAt(segments.Count - 1);
+					}
+				}
+				else if (segment != ".")
+				{
+					segments.Add(segment);
+				}
+			}
+
+			return string.Join('/', segments);
+		}
+
+		//part names are case-insensitive
+		private static ZipArchiveEntry? FindEntry(ZipArchive archive, string partName)
+		{
+			return archive.GetEntry(partName) ?? archive.Entries.FirstOrDefault(e =>
+				string.Equals(e.FullName, partName, StringComparison.OrdinalIgnoreCase));
+		}
+
+		private static byte[] ReadEntry(ZipArchiveEntry entry)
+		{
+			using var stream = entry.Open();
+			using var buffer = new MemoryStream();
+			stream.CopyTo(buffer);
+			return buffer.ToArray();
+		}
+
+		private static XDocument LoadXml(byte[] bytes)
+		{
+			using var stream = new MemoryStream(bytes);
+			return XDocument.Load(stream, LoadOptions.PreserveWhitespace);
+		}
+
+		private static byte[] SaveXml(XDocument doc, byte[] originalBytes)
+		{
+			using var stream = new MemoryStream();
+			var settings = new XmlWriterSettings
+			{
+				Encoding = DetectEncoding(originalBytes).Encoding,
+				Indent = false,
+				OmitXmlDeclaration = doc.Declaration == null
+			};
+			using (var writer = XmlWriter.Create(stream, settings))
+			{
+				doc.Save(writer);
+			}
+			return stream.ToArray();
 		}
 
 		private static string FormatDouble(double value)

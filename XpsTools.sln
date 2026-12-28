@@ -7,6 +7,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "XpsTools", "src\XpsTools\Xp
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Annotator", "src\Annotator\Annotator.csproj", "{3BB27E5E-3FDB-43AF-B82E-C36F8E5626B4}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "XpsTools.Tests", "tests\XpsTools.Tests\XpsTools.Tests.csproj", "{980D1B2C-2D67-4BBA-9923-3EBAF7994669}"
+EndProject
 Project("{66A26720-8FB5-11D2-AA7E-00C04F688DDE}") = "Solution Items", "Solution Items", "{BCA7195D-8799-4884-A0CB-06127D6F3997}"
 	ProjectSection(SolutionItems) = preProject
 		.editorconfig = .editorconfig
@@ -26,6 +28,10 @@ Global
 		{3BB27E5E-3FDB-43AF-B82E-C36F8E5626B4}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{3BB27E5E-3FDB-43AF-B82E-C36F8E5626B4}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{3BB27E5E-3FDB-43AF-B82E-C36F8E5626B4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{980D1B2C-2D67-4BBA-9923-3EBAF7994669}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{980D1B2C-2D67-4BBA-9923-3EBAF7994669}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{980D1B2C-2D67-4BBA-9923-3EBAF7994669}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{980D1B2C-2D67-4BBA-9923-3EBAF7994669}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

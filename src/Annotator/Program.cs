@@ -5,14 +5,22 @@ namespace Annotator
 	static class Program
 	{
 		/// <summary>
-		/// 
+		/// Writes sample annotations to an XPS file.
+		/// Usage: Annotator [source.xps output.xps [fallback-font.ttf]]
+		/// Without arguments, the file in TestFiles is used.
 		/// </summary>
-		static void Main(string[] args)
+		static int Main(string[] args)
 		{
+			if (args.Length == 1 || args.Length > 3)
+			{
+				Console.Error.WriteLine("Usage: Annotator [source.xps output.xps [fallback-font.ttf]]");
+				return 1;
+			}
+
 			var editor = new XpsEditor(new List<Annotation>
 			{
 				//create a single annotation on the first page in blue, bold and italics
-				//at fixed position 100, 100
+				//at fixed position 37, 240
 				new Annotation
 				{
 					ForegroundColor = Colors.Blue,
@@ -38,14 +46,40 @@ namespace Annotator
 
 			try
 			{
-				editor.ApplyAnnotations(@"..\..\..\..\TestFiles\Office2007_EUROTEST.xps",
-					@"..\..\..\..\TestFiles\Office2007_EUROTEST-modified.xps");
+				if (args.Length == 3)
+				{
+					editor.FallbackFontPath = args[2];
+				}
+
+				var source = args.Length > 0 ? args[0] : Path.Combine(FindTestFiles(), "Office2007_EUROTEST.xps");
+				var output = args.Length > 0 ? args[1] : Path.Combine(FindTestFiles(), "Office2007_EUROTEST-modified.xps");
+
+				var count = editor.ApplyAnnotations(source, output);
+				foreach (var warning in editor.Warnings)
+				{
+					Console.Error.WriteLine($"Warning: {warning}");
+				}
+				Console.WriteLine($"Annotated {count} page(s): {output}");
+				return 0;
 			}
 			catch (Exception ex)
 			{
-				Console.WriteLine($"Error saving {ex.Message}");
-				Console.Read();
+				Console.Error.WriteLine($"Error saving {ex.Message}");
+				return 1;
 			}
+		}
+
+		private static string FindTestFiles()
+		{
+			for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
+			{
+				var candidate = Path.Combine(dir.FullName, "TestFiles");
+				if (Directory.Exists(candidate))
+				{
+					return candidate;
+				}
+			}
+			throw new DirectoryNotFoundException("The TestFiles folder was not found.");
 		}
 	}
 }

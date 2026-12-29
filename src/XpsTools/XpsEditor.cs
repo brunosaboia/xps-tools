@@ -79,11 +79,16 @@ namespace Std.XpsTools
 		private static readonly AnnotationData[] EmptyAnnotations = Array.Empty<AnnotationData>();
 		private const string AnnotationCanvasName = "_Annotations_";
 		private const string ContentTypesPartName = "[Content_Types].xml";
-		private const string FixedRepresentationType = "http://schemas.microsoft.com/xps/2005/06/fixedrepresentation";
-		private const string RequiredResourceType = "http://schemas.microsoft.com/xps/2005/06/required-resource";
 		private const string FontContentType = "application/vnd.ms-opentype";
 		private static readonly string[] FontExtensions = { ".ttf", ".otf", ".ttc", ".odttf" };
-		private static readonly XNamespace XpsNamespace = "http://schemas.microsoft.com/xps/2005/06";
+
+		//XPS and OpenXPS (ECMA-388) only differ in the namespace used
+		//for the markup, which also prefixes the relationship types
+		private static readonly XNamespace[] FormatNamespaces =
+		{
+			"http://schemas.microsoft.com/xps/2005/06",
+			"http://schemas.openxps.org/oxps/v1.0"
+		};
 		private static readonly XNamespace RelationshipsNamespace = "http://schemas.openxmlformats.org/package/2006/relationships";
 		private static readonly XNamespace ContentTypesNamespace = "http://schemas.openxmlformats.org/package/2006/content-types";
 		private readonly List<string> _warnings = new List<string>();
@@ -149,8 +154,8 @@ namespace Std.XpsTools
 			var succeeded = false;
 			try
 			{
-				using var sourceArchive = ZipFile.OpenRead(sourcePath);
-				var pages = GetPages(sourceArchive);
+				using var sourceArchive = OpenPackage(sourcePath);
+				var pages = GetPages(sourceArchive, out var format);
 				var packageFonts = GetPackageFonts(sourceArchive);
 				var fallbackFont = LoadFallbackFont(out var fallbackFontData);
 
@@ -160,7 +165,7 @@ namespace Std.XpsTools
 					var entry = FindEntry(sourceArchive, page.PartName) ??
 						throw new InvalidOperationException($"Page {page.PartName} was not found in the XPS package.");
 					var usedFonts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-					var updated = ApplyAnnotationsToPage(entry, page.Index, packageFonts, fallbackFont, usedFonts, out var modified);
+					var updated = ApplyAnnotationsToPage(entry, page.Index, format, packageFonts, fallbackFont, usedFonts, out var modified);
 					if (!modified)
 					{
 						continue;
@@ -168,7 +173,7 @@ namespace Std.XpsTools
 
 					updatedParts[page.PartName] = updated;
 					_annotatedPages.Add(page.Index);
-					AddFontRelationships(sourceArchive, page.PartName, usedFonts, updatedParts);
+					AddFontRelationships(sourceArchive, format, page.PartName, usedFonts, updatedParts);
 
 					if (fallbackFont != null && usedFonts.Contains(fallbackFont.PartName) &&
 						!updatedParts.ContainsKey(fallbackFont.PartName))
@@ -223,6 +228,7 @@ namespace Std.XpsTools
 		private byte[] ApplyAnnotationsToPage(
 			ZipArchiveEntry entry,
 			int pageIndex,
+			XNamespace format,
 			List<PackageFont> packageFonts,
 			PackageFont? fallbackFont,
 			HashSet<string> usedFonts,
@@ -245,7 +251,7 @@ namespace Std.XpsTools
 				return bytes;
 			}
 
-			var glyphs = ExtractGlyphs(fixedPage, Matrix.Identity).ToArray();
+			var glyphs = ExtractGlyphs(fixedPage, format, Matrix.Identity).ToArray();
 			var pageFontUri = glyphs.Select(g => g.FontUri).FirstOrDefault(uri => !string.IsNullOrWhiteSpace(uri));
 			var defaultFontSize = glyphs.Select(g => g.FontSize).FirstOrDefault(size => size.HasValue) ?? 12d;
 
@@ -267,7 +273,7 @@ namespace Std.XpsTools
 				usedFonts.Add(ResolvePartName(entry.FullName, fontUri));
 				foreach (var location in locations)
 				{
-					addedGlyphs.Add(CreateGlyphElement(annotation, location, fontUri, font, fontSize));
+					addedGlyphs.Add(CreateGlyphElement(format, annotation, location, fontUri, font, fontSize));
 				}
 			}
 
@@ -277,7 +283,7 @@ namespace Std.XpsTools
 				return bytes;
 			}
 
-			var canvas = new XElement(XpsNamespace + "Canvas",
+			var canvas = new XElement(format + "Canvas",
 				new XAttribute("Name", AnnotationCanvasName));
 			foreach (var glyph in addedGlyphs)
 			{
@@ -302,11 +308,11 @@ namespace Std.XpsTools
 				.ToArray();
 		}
 
-		private static IEnumerable<GlyphInfo> ExtractGlyphs(XElement element, Matrix inheritedTransform)
+		private static IEnumerable<GlyphInfo> ExtractGlyphs(XElement element, XNamespace format, Matrix inheritedTransform)
 		{
-			var currentTransform = Matrix.Multiply(GetRenderTransform(element), inheritedTransform);
+			var currentTransform = Matrix.Multiply(GetRenderTransform(element, format), inheritedTransform);
 
-			if (element.Name == XpsNamespace + "Glyphs")
+			if (element.Name == format + "Glyphs")
 			{
 				var text = UnescapeUnicodeString(element.Attribute("UnicodeString")?.Value ?? string.Empty);
 				var originX = ParseDouble(element.Attribute("OriginX")?.Value);
@@ -323,14 +329,14 @@ namespace Std.XpsTools
 				{
 					continue;
 				}
-				foreach (var glyph in ExtractGlyphs(child, currentTransform))
+				foreach (var glyph in ExtractGlyphs(child, format, currentTransform))
 				{
 					yield return glyph;
 				}
 			}
 		}
 
-		private static Matrix GetRenderTransform(XElement element)
+		private static Matrix GetRenderTransform(XElement element, XNamespace format)
 		{
 			var attr = element.Attribute("RenderTransform");
 			if (attr != null)
@@ -345,7 +351,7 @@ namespace Std.XpsTools
 				return Matrix.Identity;
 			}
 
-			var matrixTransform = renderTransform.Element(XpsNamespace + "MatrixTransform");
+			var matrixTransform = renderTransform.Element(format + "MatrixTransform");
 			var matrixValue = matrixTransform?.Attribute("Matrix")?.Value;
 			return ParseMatrix(matrixValue);
 		}
@@ -451,13 +457,14 @@ namespace Std.XpsTools
 		}
 
 		private XElement CreateGlyphElement(
+			XNamespace format,
 			AnnotationData annotation,
 			Point position,
 			string fontUri,
 			PackageFont? font,
 			double fontSize)
 		{
-			var glyph = new XElement(XpsNamespace + "Glyphs",
+			var glyph = new XElement(format + "Glyphs",
 				new XAttribute("UnicodeString", EscapeUnicodeString(annotation.Annotation.Text ?? string.Empty)),
 				new XAttribute("OriginX", FormatDouble(position.X)),
 				new XAttribute("OriginY", FormatDouble(position.Y)),
@@ -475,8 +482,8 @@ namespace Std.XpsTools
 
 			if (annotation.Annotation.CustomTransform != null)
 			{
-				var renderTransform = new XElement(XpsNamespace + "Glyphs.RenderTransform",
-					new XElement(XpsNamespace + "MatrixTransform",
+				var renderTransform = new XElement(format + "Glyphs.RenderTransform",
+					new XElement(format + "MatrixTransform",
 						new XAttribute("Matrix", annotation.Annotation.CustomTransform.Matrix.ToXpsString())));
 				glyph.Add(renderTransform);
 			}
@@ -611,10 +618,12 @@ namespace Std.XpsTools
 		/// </summary>
 		private static void AddFontRelationships(
 			ZipArchive archive,
+			XNamespace format,
 			string pagePartName,
 			IEnumerable<string> fontPartNames,
 			Dictionary<string, byte[]> updatedParts)
 		{
+			var requiredResourceType = format.NamespaceName + "/required-resource";
 			var directory = GetDirectoryName(pagePartName);
 			var fileName = pagePartName.Substring(pagePartName.LastIndexOf('/') + 1);
 			var relsPartName = (directory.Length == 0 ? string.Empty : directory + "/") + $"_rels/{fileName}.rels";
@@ -626,7 +635,7 @@ namespace Std.XpsTools
 				: LoadXml(original);
 
 			var declared = doc.Root!.Elements(RelationshipsNamespace + "Relationship")
-				.Where(r => r.Attribute("Type")?.Value == RequiredResourceType)
+				.Where(r => r.Attribute("Type")?.Value == requiredResourceType)
 				.Select(r => ResolvePartName(pagePartName, r.Attribute("Target")?.Value ?? string.Empty))
 				.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -640,7 +649,7 @@ namespace Std.XpsTools
 			{
 				doc.Root.Add(new XElement(RelationshipsNamespace + "Relationship",
 					new XAttribute("Id", $"R{Guid.NewGuid():N}"),
-					new XAttribute("Type", RequiredResourceType),
+					new XAttribute("Type", requiredResourceType),
 					new XAttribute("Target", "/" + font)));
 			}
 			updatedParts[entry?.FullName ?? relsPartName] = SaveXml(doc, original);
@@ -658,6 +667,18 @@ namespace Std.XpsTools
 			updatedParts[entry.FullName] = SaveXml(doc, original);
 		}
 
+		private static ZipArchive OpenPackage(string path)
+		{
+			try
+			{
+				return ZipFile.OpenRead(path);
+			}
+			catch (InvalidDataException ex)
+			{
+				throw new InvalidOperationException($"{path} is not an XPS or OpenXPS document.", ex);
+			}
+		}
+
 		/// <summary>
 		/// The package relationships identify the main part, whose name is up to the producer.
 		/// </summary>
@@ -667,21 +688,30 @@ namespace Std.XpsTools
 			var target = relsEntry == null
 				? null
 				: LoadXml(ReadEntry(relsEntry)).Root!.Elements(RelationshipsNamespace + "Relationship")
-					.FirstOrDefault(r => r.Attribute("Type")?.Value == FixedRepresentationType)
+					.FirstOrDefault(r => FormatNamespaces.Any(ns =>
+						r.Attribute("Type")?.Value == ns.NamespaceName + "/fixedrepresentation"))
 					?.Attribute("Target")?.Value;
 
 			return string.IsNullOrWhiteSpace(target) ? "FixedDocSeq.fdseq" : ResolvePartName(string.Empty, target);
 		}
 
-		private static List<PageInfo> GetPages(ZipArchive archive)
+		private static List<PageInfo> GetPages(ZipArchive archive, out XNamespace format)
 		{
 			var fixedDocSeqPath = GetFixedDocumentSequencePath(archive);
 			var fixedDocSeqEntry = FindEntry(archive, fixedDocSeqPath) ??
-				throw new InvalidOperationException($"{fixedDocSeqPath} was not found in the XPS package.");
+				throw new InvalidOperationException(
+					$"The file is not a valid XPS or OpenXPS document: {fixedDocSeqPath} was not found.");
 
 			using var seqStream = fixedDocSeqEntry.Open();
 			var seqDoc = XDocument.Load(seqStream, LoadOptions.PreserveWhitespace);
-			var documentRefs = seqDoc.Root?.Elements(XpsNamespace + "DocumentReference") ?? Enumerable.Empty<XElement>();
+			var rootName = seqDoc.Root!.Name;
+			if (rootName.LocalName != "FixedDocumentSequence" || !FormatNamespaces.Contains(rootName.Namespace))
+			{
+				throw new InvalidOperationException(
+					$"The file is not a valid XPS or OpenXPS document: {fixedDocSeqPath} contains {rootName}.");
+			}
+			format = rootName.Namespace;
+			var documentRefs = seqDoc.Root.Elements(format + "DocumentReference");
 
 			var pages = new List<PageInfo>();
 			var index = 0;
@@ -699,7 +729,7 @@ namespace Std.XpsTools
 
 				using var docStream = docEntry.Open();
 				var doc = XDocument.Load(docStream, LoadOptions.PreserveWhitespace);
-				var pageContents = doc.Root?.Elements(XpsNamespace + "PageContent") ?? Enumerable.Empty<XElement>();
+				var pageContents = doc.Root?.Elements(format + "PageContent") ?? Enumerable.Empty<XElement>();
 
 				foreach (var pageContent in pageContents)
 				{

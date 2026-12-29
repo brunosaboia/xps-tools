@@ -1,7 +1,9 @@
 # xps-tools
 A tool written in C# for writing annotations on XPS documents
 
-This tool tries to make it easy to write annotations to an existing [XPS file](https://en.wikipedia.org/wiki/Open_XML_Paper_Specification). 
+This tool tries to make it easy to write annotations to an existing [XPS file](https://en.wikipedia.org/wiki/Open_XML_Paper_Specification).
+Both the original XPS format (`.xps`) and OpenXPS (`.oxps`, ECMA-388) are supported. The
+format is detected from the content, and the output keeps it.
 
 ## .NET 10
 This version targets .NET 10 and runs cross-platform by updating XPS page markup directly.

@@ -4,20 +4,39 @@ using Std.XpsTools;
 
 namespace XpsTools.Tests
 {
-	public sealed class XpsEditorTests : IDisposable
+	public sealed class XpsTests() : XpsEditorTests(XpsNamespace);
+
+	public sealed class OpenXpsTests() : XpsEditorTests("http://schemas.openxps.org/oxps/v1.0");
+
+	/// <summary>
+	/// Every test runs against both formats.
+	/// </summary>
+	public abstract class XpsEditorTests : IDisposable
 	{
+		protected const string XpsNamespace = "http://schemas.microsoft.com/xps/2005/06";
 		private const string Page1 = "Documents/1/Pages/1.fpage";
 		private const string Page2 = "Documents/1/Pages/2.fpage";
 		private const string WingdingsPart = "Resources/Fonts/font_5.ttf"; //only contains "q"
 		private const string ArialPart = "Resources/Fonts/font_3.ttf";
 		private const string NameGlyphs =
 			"<Glyphs UnicodeString=\"Name\" OriginX=\"10\" OriginY=\"10\" FontUri=\"/fonts/a.ttf\" FontRenderingEmSize=\"10\"/>";
-		private static readonly XNamespace Xps = "http://schemas.microsoft.com/xps/2005/06";
-		private static readonly string Sample = Path.Combine(AppContext.BaseDirectory, "Office2007_EUROTEST.xps");
 
+		private readonly XNamespace _format;
 		private readonly string _dir = Directory.CreateTempSubdirectory("xps-tools-tests").FullName;
 		private string Source => Path.Combine(_dir, "source.xps");
 		private string Output => Path.Combine(_dir, "output.xps");
+
+		private string Sample { get; }
+
+		protected XpsEditorTests(string format)
+		{
+			_format = format;
+			Sample = Path.Combine(AppContext.BaseDirectory, "Office2007_EUROTEST.xps");
+			if (format != XpsNamespace)
+			{
+				Sample = ConvertSample(Sample, format);
+			}
+		}
 
 		public void Dispose() => Directory.Delete(_dir, recursive: true);
 
@@ -101,6 +120,28 @@ namespace XpsTools.Tests
 				new XpsEditor([Absolute("test")]).ApplyAnnotations(Source, Output));
 
 			Assert.Equal("previous", File.ReadAllText(Output));
+		}
+
+		[Fact]
+		public void RejectsFilesInOtherFormats()
+		{
+			var editor = new XpsEditor([Absolute("test")]);
+
+			File.WriteAllText(Source, "not a zip");
+			AssertRejected();
+
+			File.Delete(Source);
+			using (var archive = ZipFile.Open(Source, ZipArchiveMode.Create))
+			{
+				archive.CreateEntry("word/document.xml");
+			}
+			AssertRejected();
+
+			void AssertRejected()
+			{
+				var error = Assert.Throws<InvalidOperationException>(() => editor.ApplyAnnotations(Source, Output));
+				Assert.Contains("XPS or OpenXPS document", error.Message);
+			}
 		}
 
 		[Fact]
@@ -252,12 +293,12 @@ namespace XpsTools.Tests
 			if (sequence != null)
 			{
 				Write("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
-					"<Relationship Id=\"R1\" Type=\"http://schemas.microsoft.com/xps/2005/06/fixedrepresentation\" " +
+					$"<Relationship Id=\"R1\" Type=\"{_format}/fixedrepresentation\" " +
 					$"Target=\"{sequence}\"/></Relationships>");
 			}
-			Write(sequence?.TrimStart('/') ?? "FixedDocSeq.fdseq", $"<FixedDocumentSequence xmlns=\"{Xps}\"><DocumentReference Source=\"{document}\"/></FixedDocumentSequence>");
-			Write("Documents/1/FixedDoc.fdoc", $"<FixedDocument xmlns=\"{Xps}\"><PageContent Source=\"{page}\"/></FixedDocument>");
-			Write(Page1, $"<FixedPage xmlns=\"{Xps}\">{body}</FixedPage>");
+			Write(sequence?.TrimStart('/') ?? "FixedDocSeq.fdseq", $"<FixedDocumentSequence xmlns=\"{_format}\"><DocumentReference Source=\"{document}\"/></FixedDocumentSequence>");
+			Write("Documents/1/FixedDoc.fdoc", $"<FixedDocument xmlns=\"{_format}\"><PageContent Source=\"{page}\"/></FixedDocument>");
+			Write(Page1, $"<FixedPage xmlns=\"{_format}\">{body}</FixedPage>");
 			foreach (var font in fonts ?? [])
 			{
 				using var stream = archive.CreateEntry(font.Key).Open();
@@ -271,7 +312,32 @@ namespace XpsTools.Tests
 			}
 		}
 
-		private static byte[] SampleFont(string part) => Read(Sample, part);
+		private string ConvertSample(string source, string format)
+		{
+			var folder = Directory.CreateDirectory(Path.Combine(_dir, "sample")).FullName;
+			var converted = Path.Combine(folder, "sample.oxps");
+			using var input = ZipFile.OpenRead(source);
+			using var output = ZipFile.Open(converted, ZipArchiveMode.Create);
+			foreach (var entry in input.Entries)
+			{
+				using var target = output.CreateEntry(entry.FullName).Open();
+				if (Path.GetExtension(entry.FullName) is ".fdseq" or ".fdoc" or ".fpage" or ".rels")
+				{
+					using var reader = new StreamReader(entry.Open());
+					var text = reader.ReadToEnd().Replace(XpsNamespace, format);
+					using var writer = new StreamWriter(target, reader.CurrentEncoding);
+					writer.Write(text);
+				}
+				else
+				{
+					using var stream = entry.Open();
+					stream.CopyTo(target);
+				}
+			}
+			return converted;
+		}
+
+		private byte[] SampleFont(string part) => Read(Sample, part);
 
 		private static byte[] Read(string package, string part)
 		{
@@ -284,12 +350,13 @@ namespace XpsTools.Tests
 
 		private XDocument Load(string part) => XDocument.Load(new MemoryStream(Read(Output, part)));
 
-		private List<XElement> Added(string page) => Load(page).Root!.Elements(Xps + "Canvas")
+		private List<XElement> Added(string page) => Load(page).Root!.Elements(_format + "Canvas")
 			.Where(c => c.Attribute("Name")?.Value == "_Annotations_")
-			.Elements(Xps + "Glyphs")
+			.Elements(_format + "Glyphs")
 			.ToList();
 
 		private IEnumerable<string> FontRelationships() => Load("Documents/1/Pages/_rels/1.fpage.rels").Root!.Elements()
+			.Where(r => r.Attribute("Type")!.Value == _format.NamespaceName + "/required-resource")
 			.Select(r => r.Attribute("Target")!.Value);
 	}
 }

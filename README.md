@@ -1,6 +1,15 @@
 # xps-tools
 [![CI](https://github.com/brunosaboia/xps-tools/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/brunosaboia/xps-tools/actions/workflows/ci.yml?query=branch%3Amaster)
 
+> [!IMPORTANT]
+> This project is no longer maintained. For .NET, use
+> [OfficeIMO.Xps](https://www.nuget.org/packages/OfficeIMO.Xps) instead: it reads, edits and
+> writes both XPS and OpenXPS, and is also MIT licensed and cross-platform.
+>
+> Two things xps-tools does are not built into it: placing text relative to text already on
+> the page, and choosing an embedded font that contains the characters needed. The code here
+> stays available for that. Unpublished NuGet packaging work is on the `feat/nuget-package` branch.
+
 A tool written in C# for writing annotations on XPS documents
 
 This tool tries to make it easy to write annotations to an existing [XPS file](https://en.wikipedia.org/wiki/Open_XML_Paper_Specification).

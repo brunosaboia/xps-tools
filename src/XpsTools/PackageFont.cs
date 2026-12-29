@@ -10,6 +10,11 @@ namespace Std.XpsTools
 	/// </summary>
 	internal sealed class PackageFont
 	{
+		private const int Restricted = 0x0002;
+		private const int PreviewAndPrint = 0x0004;
+		private const int Editable = 0x0008;
+		private const int BitmapOnly = 0x0200;
+
 		private readonly Font? _font;
 
 		public string PartName { get; }
@@ -24,10 +29,20 @@ namespace Std.XpsTools
 		/// </summary>
 		public bool IsReadable => _font != null;
 
+		/// <summary>
+		/// True when documents using the font must not be edited.
+		/// </summary>
+		public bool IsPreviewAndPrintOnly { get; }
+
 		public PackageFont(string partName, byte[] data)
 		{
 			PartName = partName;
-			_font = TryLoad(Deobfuscate(partName, data));
+			var fontData = Deobfuscate(partName, data);
+			_font = TryLoad(fontData);
+
+			//when several rights are declared, the least restrictive applies
+			var rights = GetEmbeddingRights(fontData);
+			IsPreviewAndPrintOnly = (rights & PreviewAndPrint) != 0 && (rights & Editable) == 0;
 		}
 
 		/// <summary>
@@ -91,29 +106,40 @@ namespace Std.XpsTools
 		}
 
 		/// <summary>
-		/// Checks the embedding rights declared by the font (fsType in its OS/2 table).
 		/// Fonts for preview and print only are refused too, because
 		/// documents using them must not be edited.
 		/// </summary>
 		public static bool AllowsEmbedding(byte[] data)
 		{
-			const int restrictedOrPreviewOrEditable = 0x000E;
-			const int editable = 0x0008;
-			const int bitmapOnly = 0x0200;
+			var rights = GetEmbeddingRights(data);
+			return (rights & BitmapOnly) == 0 &&
+				((rights & (Restricted | PreviewAndPrint)) == 0 || (rights & Editable) != 0);
+		}
+
+		/// <summary>
+		/// Reads the embedding rights declared by the font (fsType in its OS/2 table).
+		/// Zero, which means no restrictions, is also returned when there are none declared.
+		/// </summary>
+		private static int GetEmbeddingRights(byte[] data)
+		{
+			if (data.Length < 12)
+			{
+				return 0;
+			}
 
 			var tableCount = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4));
-			for (var i = 0; i < tableCount; i++)
+			for (var i = 0; i < tableCount && 28 + (i * 16) <= data.Length; i++)
 			{
 				var record = data.AsSpan(12 + (i * 16), 16);
 				if (record[..4].SequenceEqual("OS/2"u8))
 				{
-					var offset = (int)BinaryPrimitives.ReadUInt32BigEndian(record[8..]);
-					var fsType = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(offset + 8));
-					return (fsType & bitmapOnly) == 0 &&
-						((fsType & restrictedOrPreviewOrEditable) == 0 || (fsType & editable) != 0);
+					var position = BinaryPrimitives.ReadUInt32BigEndian(record[8..]) + 8L;
+					return position + 2 <= data.Length
+						? BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan((int)position))
+						: 0;
 				}
 			}
-			return true;
+			return 0;
 		}
 
 		private static bool HasFontSignature(byte[] data)

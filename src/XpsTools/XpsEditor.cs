@@ -47,9 +47,11 @@ namespace Std.XpsTools
 		{
 			public string PartName { get; }
 			public int Index { get; }
+			public string DocumentPartName { get; }
 
-			public PageInfo(string partName, int index)
+			public PageInfo(string partName, int index, string documentPartName)
 			{
+				DocumentPartName = documentPartName;
 				PartName = partName;
 				Index = index;
 			}
@@ -104,7 +106,8 @@ namespace Std.XpsTools
 
 		/// <summary>
 		/// Problems found by the last call to <c>ApplyAnnotations</c> that did not
-		/// prevent it from completing, such as characters missing from the fonts.
+		/// prevent it from completing, such as characters missing from the fonts
+		/// or a document whose fonts do not allow editing it.
 		/// </summary>
 		public IReadOnlyList<string> Warnings => _warnings;
 
@@ -184,6 +187,8 @@ namespace Std.XpsTools
 						AddFontContentType(sourceArchive, fallbackFont.PartName, updatedParts);
 					}
 				}
+
+				AddRestrictedFontWarnings(sourceArchive, format, pages, packageFonts);
 
 				using var outputArchive = ZipFile.Open(tempPath, ZipArchiveMode.Create);
 				foreach (var entry in sourceArchive.Entries)
@@ -654,20 +659,14 @@ namespace Std.XpsTools
 			Dictionary<string, byte[]> updatedParts)
 		{
 			var requiredResourceType = format.NamespaceName + "/required-resource";
-			var directory = GetDirectoryName(pagePartName);
-			var fileName = pagePartName.Substring(pagePartName.LastIndexOf('/') + 1);
-			var relsPartName = (directory.Length == 0 ? string.Empty : directory + "/") + $"_rels/{fileName}.rels";
-
+			var relsPartName = GetRelationshipsPartName(pagePartName);
 			var entry = FindEntry(archive, relsPartName);
 			var original = entry == null ? Array.Empty<byte>() : ReadEntry(entry);
 			var doc = entry == null
 				? new XDocument(new XDeclaration("1.0", "utf-8", null), new XElement(RelationshipsNamespace + "Relationships"))
 				: LoadXml(original);
 
-			var declared = doc.Root!.Elements(RelationshipsNamespace + "Relationship")
-				.Where(r => r.Attribute("Type")?.Value == requiredResourceType)
-				.Select(r => ResolvePartName(pagePartName, r.Attribute("Target")?.Value ?? string.Empty))
-				.ToHashSet(StringComparer.OrdinalIgnoreCase);
+			var declared = GetRelationshipTargets(doc, pagePartName, requiredResourceType);
 
 			var missing = fontPartNames.Where(f => !declared.Contains(f)).ToList();
 			if (missing.Count == 0)
@@ -677,12 +676,68 @@ namespace Std.XpsTools
 
 			foreach (var font in missing)
 			{
-				doc.Root.Add(new XElement(RelationshipsNamespace + "Relationship",
+				doc.Root!.Add(new XElement(RelationshipsNamespace + "Relationship",
 					new XAttribute("Id", $"R{Guid.NewGuid():N}"),
 					new XAttribute("Type", requiredResourceType),
 					new XAttribute("Target", "/" + font)));
 			}
 			updatedParts[entry?.FullName ?? relsPartName] = SaveXml(doc, original);
+		}
+
+		private static string GetRelationshipsPartName(string partName)
+		{
+			var nameStart = partName.LastIndexOf('/') + 1;
+			return $"{partName.Substring(0, nameStart)}_rels/{partName.Substring(nameStart)}.rels";
+		}
+
+		private static HashSet<string> GetRelationshipTargets(XDocument relationships, string sourcePartName, string type)
+		{
+			return relationships.Root!.Elements(RelationshipsNamespace + "Relationship")
+				.Where(r => r.Attribute("Type")?.Value == type)
+				.Select(r => ResolvePartName(sourcePartName, r.Attribute("Target")?.Value ?? string.Empty))
+				.ToHashSet(StringComparer.OrdinalIgnoreCase);
+		}
+
+		/// <summary>
+		/// Documents using fonts licensed for preview and print only must not be edited. Such
+		/// documents should declare these fonts, but the rights in the fonts are checked as well.
+		/// </summary>
+		private void AddRestrictedFontWarnings(
+			ZipArchive archive,
+			XNamespace format,
+			List<PageInfo> pages,
+			List<PackageFont> packageFonts)
+		{
+			foreach (var document in pages.GroupBy(p => p.DocumentPartName)
+				.Where(d => d.Any(p => _annotatedPages.Contains(p.Index))))
+			{
+				var restricted = GetTargets(document.Key, "/restricted-font");
+				var used = document.SelectMany(p => GetTargets(p.PartName, "/required-resource"))
+					.ToHashSet(StringComparer.OrdinalIgnoreCase);
+				restricted.UnionWith(packageFonts
+					.Where(f => f.IsPreviewAndPrintOnly && used.Contains(f.PartName))
+					.Select(f => f.PartName));
+				if (restricted.Count == 0)
+				{
+					continue;
+				}
+
+				var names = restricted
+					.Select(part => packageFonts.FirstOrDefault(f =>
+						string.Equals(f.PartName, part, StringComparison.OrdinalIgnoreCase))?.FamilyName ?? part)
+					.Distinct()
+					.OrderBy(name => name, StringComparer.Ordinal);
+				_warnings.Add($"Document {document.Key} should not be edited; it uses fonts licensed " +
+					$"for preview and print only ({string.Join(", ", names)}).");
+			}
+
+			HashSet<string> GetTargets(string partName, string type)
+			{
+				var entry = FindEntry(archive, GetRelationshipsPartName(partName));
+				return entry == null
+					? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+					: GetRelationshipTargets(LoadXml(ReadEntry(entry)), partName, format.NamespaceName + type);
+			}
 		}
 
 		private static void AddFontContentType(ZipArchive archive, string fontPartName, Dictionary<string, byte[]> updatedParts)
@@ -770,7 +825,7 @@ namespace Std.XpsTools
 					}
 
 					var pagePath = ResolvePartName(docPath, pageSource);
-					pages.Add(new PageInfo(pagePath, index));
+					pages.Add(new PageInfo(pagePath, index, docEntry.FullName));
 					index++;
 				}
 			}

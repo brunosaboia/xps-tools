@@ -286,10 +286,7 @@ namespace XpsTools.Tests
 		public void RespectsTheEmbeddingRightsOfTheFallbackFont(int rights, bool allowed)
 		{
 			CreatePackage(NameGlyphs, fonts: new() { ["fonts/a.ttf"] = SampleFont(WingdingsPart) });
-			var font = SampleFont(ArialPart);
-			var os2Record = font.AsSpan().IndexOf("OS/2"u8);
-			var os2 = (int)BinaryPrimitives.ReadUInt32BigEndian(font.AsSpan(os2Record + 8));
-			BinaryPrimitives.WriteUInt16BigEndian(font.AsSpan(os2 + 8), (ushort)rights);
+			var font = ArialWithRights(rights);
 			var fallback = Path.Combine(_dir, "fallback.ttf");
 			File.WriteAllBytes(fallback, font);
 
@@ -298,6 +295,65 @@ namespace XpsTools.Tests
 
 			Assert.Equal(allowed, error == null);
 			Assert.True(allowed || error!.Message.Contains("does not allow embedding"));
+		}
+
+		[Theory]
+		[InlineData(0x0000, false)]
+		[InlineData(0x0004, true)]
+		[InlineData(0x0008, false)]
+		[InlineData(0x000C, false)] //the least restrictive applies
+		public void WarnsWhenThePageUsesAPreviewAndPrintFont(int rights, bool warns)
+		{
+			CreatePackage(NameGlyphs,
+				fonts: new() { ["fonts/a.ttf"] = ArialWithRights(rights) },
+				relationships: new() { [Page1] = ("required-resource", "../../../fonts/a.ttf") });
+
+			AssertRestrictedFontWarning(warns ? "Arial" : null);
+		}
+
+		[Fact]
+		public void WarnsWhenTheDocumentDeclaresARestrictedFont()
+		{
+			CreatePackage(NameGlyphs,
+				fonts: new() { ["fonts/a.ttf"] = SampleFont(ArialPart), ["fonts/b.odttf"] = [1, 2, 3] },
+				relationships: new() { ["Documents/1/FixedDoc.fdoc"] = ("restricted-font", "/fonts/b.odttf") });
+
+			AssertRestrictedFontWarning("fonts/b.odttf");
+		}
+
+		[Fact]
+		public void DoesNotWarnAboutUnusedFontsOrUnchangedDocuments()
+		{
+			CreatePackage(NameGlyphs,
+				fonts: new() { ["fonts/a.ttf"] = SampleFont(ArialPart), ["fonts/b.ttf"] = ArialWithRights(4) });
+			AssertRestrictedFontWarning(null);
+
+			File.Delete(Source);
+			CreatePackage(NameGlyphs,
+				fonts: new() { ["fonts/a.ttf"] = ArialWithRights(4) },
+				relationships: new() { [Page1] = ("required-resource", "/fonts/a.ttf") });
+			var annotation = Absolute("test");
+			annotation.PageNumber = 5;
+			var editor = new XpsEditor([annotation]);
+
+			Assert.Equal(0, editor.ApplyAnnotations(Source, Output));
+			Assert.Empty(editor.Warnings);
+		}
+
+		private void AssertRestrictedFontWarning(string? font)
+		{
+			var editor = new XpsEditor([Absolute("test")]);
+
+			Assert.Equal(1, editor.ApplyAnnotations(Source, Output));
+
+			if (font == null)
+			{
+				Assert.Empty(editor.Warnings);
+			}
+			else
+			{
+				Assert.Contains($"preview and print only ({font})", Assert.Single(editor.Warnings));
+			}
 		}
 
 		[Theory]
@@ -344,7 +400,8 @@ namespace XpsTools.Tests
 			string page = "Pages/1.fpage",
 			string? sequence = null,
 			string contentTypes = "",
-			Dictionary<string, byte[]>? fonts = null)
+			Dictionary<string, byte[]>? fonts = null,
+			Dictionary<string, (string Type, string Target)>? relationships = null)
 		{
 			using var archive = ZipFile.Open(Source, ZipArchiveMode.Create);
 			Write("[Content_Types].xml", $"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">{contentTypes}</Types>");
@@ -357,6 +414,13 @@ namespace XpsTools.Tests
 			Write(sequence?.TrimStart('/') ?? "FixedDocSeq.fdseq", $"<FixedDocumentSequence xmlns=\"{_format}\"><DocumentReference Source=\"{document}\"/></FixedDocumentSequence>");
 			Write("Documents/1/FixedDoc.fdoc", $"<FixedDocument xmlns=\"{_format}\"><PageContent Source=\"{page}\"/></FixedDocument>");
 			Write(Page1, $"<FixedPage xmlns=\"{_format}\">{body}</FixedPage>");
+			foreach (var (part, (type, target)) in relationships ?? [])
+			{
+				var name = part.LastIndexOf('/') + 1;
+				Write($"{part[..name]}_rels/{part[name..]}.rels",
+					"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+					$"<Relationship Id=\"R1\" Type=\"{_format}/{type}\" Target=\"{target}\"/></Relationships>");
+			}
 			foreach (var font in fonts ?? [])
 			{
 				using var stream = archive.CreateEntry(font.Key).Open();
@@ -393,6 +457,15 @@ namespace XpsTools.Tests
 				}
 			}
 			return converted;
+		}
+
+		private byte[] ArialWithRights(int rights)
+		{
+			var font = SampleFont(ArialPart);
+			var os2Record = font.AsSpan().IndexOf("OS/2"u8);
+			var os2 = (int)BinaryPrimitives.ReadUInt32BigEndian(font.AsSpan(os2Record + 8));
+			BinaryPrimitives.WriteUInt16BigEndian(font.AsSpan(os2 + 8), (ushort)rights);
+			return font;
 		}
 
 		private byte[] SampleFont(string part) => Read(Sample, part);

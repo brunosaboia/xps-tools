@@ -27,5 +27,8 @@ font file to embed, obfuscated as the format requires. Fonts marked as restricte
 preview and print only are refused (check that the license allows embedding, too). Otherwise the annotation is
 still written, and the problem is listed in `XpsEditor.Warnings`.
 
+Documents using fonts licensed for preview and print only should not be edited. They are
+still annotated, but `XpsEditor.Warnings` says so.
+
 # License
 This project is licensed under the [MIT License](LICENSE).

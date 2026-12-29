@@ -7,6 +7,24 @@ This tool tries to make it easy to write annotations to an existing [XPS file](h
 Both the original XPS format (`.xps`) and OpenXPS (`.oxps`, ECMA-388) are supported. The
 format is detected from the content, and the output keeps it.
 
+## Usage
+```csharp
+using Std.XpsTools;
+
+var editor = new XpsEditor(new List<Annotation>
+{
+    new Annotation
+    {
+        Text = "Approved",
+        PositionMethod = PositioningMethod.Absolute,
+        Position = new Point(100, 100), // in 1/96 inch from the top left corner
+        PageNumber = 0                  // the first page; leave it out for every page
+    }
+});
+
+editor.ApplyAnnotations("source.xps", "output.xps");
+```
+
 ## .NET 10
 This version targets .NET 10 and runs cross-platform by updating XPS page markup directly.
 
@@ -31,4 +49,4 @@ Documents using fonts licensed for preview and print only should not be edited. 
 still annotated, but `XpsEditor.Warnings` says so.
 
 # License
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [MIT License](https://github.com/brunosaboia/xps-tools/blob/master/LICENSE).

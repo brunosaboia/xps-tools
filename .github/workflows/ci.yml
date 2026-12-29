@@ -24,3 +24,4 @@ jobs:
       # The solution build includes the demo, which `dotnet test` alone would skip
       - run: dotnet build XpsTools.sln --configuration Release
       - run: dotnet test XpsTools.sln --configuration Release --no-build
+      - run: dotnet pack XpsTools.sln --configuration Release --no-build --output packages

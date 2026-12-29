@@ -5,6 +5,27 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <PackageId>XpsTools</PackageId>
+    <Version>2.0.0</Version>
+    <Authors>Bruno Saboia de Albuquerque</Authors>
+    <Description>Writes text annotations on existing XPS and OpenXPS (.oxps) documents. Cross-platform.</Description>
+    <PackageTags>xps;oxps;openxps;annotation</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/brunosaboia/xps-tools</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/brunosaboia/xps-tools</RepositoryUrl>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Not every public member needs a comment -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="SixLabors.Fonts" Version="1.0.0" />
   </ItemGroup>

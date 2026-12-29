@@ -253,7 +253,7 @@ namespace Std.XpsTools
 
 			var glyphs = ExtractGlyphs(fixedPage, format, Matrix.Identity).ToArray();
 			var pageFontUri = glyphs.Select(g => g.FontUri).FirstOrDefault(uri => !string.IsNullOrWhiteSpace(uri));
-			var defaultFontSize = glyphs.Select(g => g.FontSize).FirstOrDefault(size => size.HasValue) ?? 12d;
+			var defaultFontSize = Math.Round(glyphs.Select(g => g.FontSize).FirstOrDefault(size => size > 0) ?? 12d, 4);
 
 			var addedGlyphs = new List<XElement>();
 			foreach (var annotation in annotations)
@@ -319,7 +319,10 @@ namespace Std.XpsTools
 				var originY = ParseDouble(element.Attribute("OriginY")?.Value);
 				var origin = currentTransform.Transform(new Point(originX, originY));
 				var fontUri = element.Attribute("FontUri")?.Value;
-				var fontSize = ParseOptionalDouble(element.Attribute("FontRenderingEmSize")?.Value);
+				//producers may store a large size and scale it down, so use the size as displayed
+				var verticalScale = Math.Sqrt(
+					(currentTransform.M21 * currentTransform.M21) + (currentTransform.M22 * currentTransform.M22));
+				var fontSize = ParseOptionalDouble(element.Attribute("FontRenderingEmSize")?.Value) * verticalScale;
 				yield return new GlyphInfo(text, origin, fontUri, fontSize);
 			}
 

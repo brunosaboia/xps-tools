@@ -176,6 +176,19 @@ namespace XpsTools.Tests
 		}
 
 		[Fact]
+		public void DefaultTextSizeIsTheDisplayedSizeOfThePageText()
+		{
+			CreatePackage(NameGlyphs
+				.Replace("FontRenderingEmSize=\"10\"", "FontRenderingEmSize=\"327.68\" RenderTransform=\"0.0488281,0,0,0.0488281,0,0\""));
+			var annotation = Absolute("test");
+			annotation.TextSize = 0;
+
+			new XpsEditor([annotation]).ApplyAnnotations(Source, Output);
+
+			Assert.Equal("16", Assert.Single(Added(Page1)).Attribute("FontRenderingEmSize")!.Value);
+		}
+
+		[Fact]
 		public void AbsoluteAnnotationIgnoresEmptyTextOnThePage()
 		{
 			CreatePackage(NameGlyphs.Replace("Name", ""));

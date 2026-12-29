@@ -64,7 +64,8 @@ namespace Std.XpsTools
 	/// Size of the annotation text.
 	///
 	/// <c>TextSize</c> is specified in units of
-	/// 1/96 per inch.
+	/// 1/96 per inch. If not specified, the default is the
+	/// displayed size of the first text on the page.
 	/// </summary>
 	public double TextSize { get; set; }
 

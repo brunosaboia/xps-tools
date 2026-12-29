@@ -1,4 +1,6 @@
 # xps-tools
+[![CI](https://github.com/brunosaboia/xps-tools/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/brunosaboia/xps-tools/actions/workflows/ci.yml?query=branch%3Amaster)
+
 A tool written in C# for writing annotations on XPS documents
 
 This tool tries to make it easy to write annotations to an existing [XPS file](https://en.wikipedia.org/wiki/Open_XML_Paper_Specification).

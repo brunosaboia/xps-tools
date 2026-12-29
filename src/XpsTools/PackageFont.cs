@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text;
 using SixLabors.Fonts;
 using SixLabors.Fonts.Unicode;
@@ -72,6 +73,14 @@ namespace Std.XpsTools
 				return data;
 			}
 
+			return ApplyObfuscation(guid, data);
+		}
+
+		/// <summary>
+		/// Obfuscates a font, or restores an obfuscated one.
+		/// </summary>
+		public static byte[] ApplyObfuscation(Guid guid, byte[] data)
+		{
 			var key = Convert.FromHexString(guid.ToString("N"));
 			var result = (byte[])data.Clone();
 			for (var i = 0; i < 32; i++)
@@ -79,6 +88,32 @@ namespace Std.XpsTools
 				result[i] ^= key[15 - (i % 16)];
 			}
 			return result;
+		}
+
+		/// <summary>
+		/// Checks the embedding rights declared by the font (fsType in its OS/2 table).
+		/// Fonts for preview and print only are refused too, because
+		/// documents using them must not be edited.
+		/// </summary>
+		public static bool AllowsEmbedding(byte[] data)
+		{
+			const int restrictedOrPreviewOrEditable = 0x000E;
+			const int editable = 0x0008;
+			const int bitmapOnly = 0x0200;
+
+			var tableCount = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4));
+			for (var i = 0; i < tableCount; i++)
+			{
+				var record = data.AsSpan(12 + (i * 16), 16);
+				if (record[..4].SequenceEqual("OS/2"u8))
+				{
+					var offset = (int)BinaryPrimitives.ReadUInt32BigEndian(record[8..]);
+					var fsType = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(offset + 8));
+					return (fsType & bitmapOnly) == 0 &&
+						((fsType & restrictedOrPreviewOrEditable) == 0 || (fsType & editable) != 0);
+				}
+			}
+			return true;
 		}
 
 		private static bool HasFontSignature(byte[] data)

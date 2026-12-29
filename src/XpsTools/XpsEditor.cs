@@ -80,6 +80,7 @@ namespace Std.XpsTools
 		private const string AnnotationCanvasName = "_Annotations_";
 		private const string ContentTypesPartName = "[Content_Types].xml";
 		private const string FontContentType = "application/vnd.ms-opentype";
+		private const string ObfuscatedFontContentType = "application/vnd.ms-package.obfuscated-opentype";
 		private static readonly string[] FontExtensions = { ".ttf", ".otf", ".ttc", ".odttf" };
 
 		//XPS and OpenXPS (ECMA-388) only differ in the namespace used
@@ -96,7 +97,8 @@ namespace Std.XpsTools
 		/// <summary>
 		/// Optional path of a .ttf or .otf file to embed in the output when no font
 		/// already in the package contains all the characters of an annotation.
-		/// The font's license must allow embedding.
+		/// Fonts that do not declare the right to be embedded in editable documents are
+		/// refused; the font's license must also allow it.
 		/// </summary>
 		public string? FallbackFontPath { get; set; }
 
@@ -592,10 +594,27 @@ namespace Std.XpsTools
 
 		private static List<PackageFont> GetPackageFonts(ZipArchive archive)
 		{
+			var contentTypesEntry = FindEntry(archive, ContentTypesPartName);
+			var contentTypes = contentTypesEntry == null
+				? new List<XElement>()
+				: LoadXml(ReadEntry(contentTypesEntry)).Root!.Elements()
+					.Where(e => e.Attribute("ContentType")?.Value is FontContentType or ObfuscatedFontContentType)
+					.ToList();
+			var fontParts = GetValues("Override", "PartName");
+			var fontExtensions = GetValues("Default", "Extension");
+
+			//fonts may have any extension when their content type is declared
 			return archive.Entries
-				.Where(e => FontExtensions.Contains(Path.GetExtension(e.FullName), StringComparer.OrdinalIgnoreCase))
+				.Where(e => fontParts.Contains("/" + e.FullName) ||
+					fontExtensions.Contains(Path.GetExtension(e.FullName).TrimStart('.')) ||
+					FontExtensions.Contains(Path.GetExtension(e.FullName), StringComparer.OrdinalIgnoreCase))
 				.Select(e => new PackageFont(e.FullName, ReadEntry(e)))
 				.ToList();
+
+			HashSet<string> GetValues(string element, string attribute) => contentTypes
+				.Where(e => e.Name == ContentTypesNamespace + element)
+				.Select(e => e.Attribute(attribute)?.Value ?? string.Empty)
+				.ToHashSet(StringComparer.OrdinalIgnoreCase);
 		}
 
 		private PackageFont? LoadFallbackFont(out byte[] data)
@@ -606,13 +625,21 @@ namespace Std.XpsTools
 				return null;
 			}
 
-			data = File.ReadAllBytes(FallbackFontPath);
+			var fontData = File.ReadAllBytes(FallbackFontPath);
 			var extension = Path.GetExtension(FallbackFontPath).ToLowerInvariant();
-			var font = new PackageFont($"Resources/Fonts/{Guid.NewGuid()}{extension}", data);
+			var guid = Guid.NewGuid();
+			var font = new PackageFont($"Resources/Fonts/{guid.ToString().ToUpperInvariant()}.odttf", fontData);
 			if ((extension != ".ttf" && extension != ".otf") || !font.IsReadable)
 			{
 				throw new InvalidOperationException($"{FallbackFontPath} is not a usable .ttf or .otf font.");
 			}
+			if (!PackageFont.AllowsEmbedding(fontData))
+			{
+				throw new InvalidOperationException($"{FallbackFontPath} does not allow embedding in editable documents.");
+			}
+
+			//most fonts must be obfuscated when embedded, and it is recommended for the others
+			data = PackageFont.ApplyObfuscation(guid, fontData);
 			return font;
 		}
 
@@ -666,7 +693,7 @@ namespace Std.XpsTools
 			var doc = LoadXml(original);
 			doc.Root!.Add(new XElement(ContentTypesNamespace + "Override",
 				new XAttribute("PartName", "/" + fontPartName),
-				new XAttribute("ContentType", FontContentType)));
+				new XAttribute("ContentType", ObfuscatedFontContentType)));
 			updatedParts[entry.FullName] = SaveXml(doc, original);
 		}
 

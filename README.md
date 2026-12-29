@@ -21,7 +21,8 @@ page is the default.
 Embedded fonts often contain only the characters the document already uses. If the
 chosen font lacks some of an annotation's characters, another embedded font that has
 them all is used instead. If there is none, `XpsEditor.FallbackFontPath` can name a
-font file to embed (check that its license allows this). Otherwise the annotation is
+font file to embed, obfuscated as the format requires. Fonts marked as restricted or for
+preview and print only are refused (check that the license allows embedding, too). Otherwise the annotation is
 still written, and the problem is listed in `XpsEditor.Warnings`.
 
 # License

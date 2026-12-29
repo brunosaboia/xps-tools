@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Xml.Linq;
 using Std.XpsTools;
@@ -260,14 +261,57 @@ namespace XpsTools.Tests
 			editor.ApplyAnnotations(Source, Output);
 
 			var uri = Assert.Single(Added(Page1)).Attribute("FontUri")!.Value;
-			Assert.Equal(SampleFont(ArialPart), Read(Output, uri.TrimStart('/')));
+			var key = Convert.FromHexString(Path.GetFileNameWithoutExtension(uri).Replace("-", "")).Reverse().ToArray();
+			var embedded = Read(Output, uri.TrimStart('/'));
+			Assert.NotEqual(SampleFont(ArialPart), embedded);
+			Assert.Equal(SampleFont(ArialPart), embedded.Select((b, i) => i < 32 ? (byte)(b ^ key[i % 16]) : b));
 			Assert.Equal([uri], FontRelationships());
-			Assert.Contains(Load("[Content_Types].xml").Root!.Elements(), e => e.Attribute("PartName")?.Value == uri);
+			Assert.Contains(Load("[Content_Types].xml").Root!.Elements(), e => e.Attribute("PartName")?.Value == uri &&
+				e.Attribute("ContentType")!.Value == "application/vnd.ms-package.obfuscated-opentype");
 			Assert.Empty(editor.Warnings);
 
 			new XpsEditor([Absolute("q")]) { FallbackFontPath = fallback }.ApplyAnnotations(Source, Output);
 			using var archive = ZipFile.OpenRead(Output);
-			Assert.Single(archive.Entries, e => e.FullName.EndsWith(".ttf"));
+			Assert.Single(archive.Entries, e => e.FullName.EndsWith("ttf"));
+		}
+
+		[Theory]
+		[InlineData(0x0000, true)]
+		[InlineData(0x0002, false)] //restricted
+		[InlineData(0x0004, false)] //preview and print
+		[InlineData(0x0008, true)] //editable
+		[InlineData(0x000C, true)] //the least restrictive applies
+		[InlineData(0x0108, true)] //no subsetting
+		[InlineData(0x0200, false)] //bitmaps only
+		public void RespectsTheEmbeddingRightsOfTheFallbackFont(int rights, bool allowed)
+		{
+			CreatePackage(NameGlyphs, fonts: new() { ["fonts/a.ttf"] = SampleFont(WingdingsPart) });
+			var font = SampleFont(ArialPart);
+			var os2Record = font.AsSpan().IndexOf("OS/2"u8);
+			var os2 = (int)BinaryPrimitives.ReadUInt32BigEndian(font.AsSpan(os2Record + 8));
+			BinaryPrimitives.WriteUInt16BigEndian(font.AsSpan(os2 + 8), (ushort)rights);
+			var fallback = Path.Combine(_dir, "fallback.ttf");
+			File.WriteAllBytes(fallback, font);
+
+			var editor = new XpsEditor([Absolute("test")]) { FallbackFontPath = fallback };
+			var error = Record.Exception(() => editor.ApplyAnnotations(Source, Output));
+
+			Assert.Equal(allowed, error == null);
+			Assert.True(allowed || error!.Message.Contains("does not allow embedding"));
+		}
+
+		[Theory]
+		[InlineData("<Override PartName=\"/fonts/b.bin\"")]
+		[InlineData("<Default Extension=\"BIN\"")]
+		public void FindsFontsByContentType(string declaration)
+		{
+			CreatePackage(NameGlyphs,
+				contentTypes: declaration + " ContentType=\"application/vnd.ms-opentype\"/>",
+				fonts: new() { ["fonts/a.ttf"] = SampleFont(WingdingsPart), ["fonts/b.bin"] = SampleFont(ArialPart) });
+
+			new XpsEditor([Absolute("test")]).ApplyAnnotations(Source, Output);
+
+			Assert.Equal("/fonts/b.bin", Assert.Single(Added(Page1)).Attribute("FontUri")!.Value);
 		}
 
 		[Theory]
@@ -299,10 +343,11 @@ namespace XpsTools.Tests
 			string document = "/Documents/1/FixedDoc.fdoc",
 			string page = "Pages/1.fpage",
 			string? sequence = null,
+			string contentTypes = "",
 			Dictionary<string, byte[]>? fonts = null)
 		{
 			using var archive = ZipFile.Open(Source, ZipArchiveMode.Create);
-			Write("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
+			Write("[Content_Types].xml", $"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">{contentTypes}</Types>");
 			if (sequence != null)
 			{
 				Write("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +

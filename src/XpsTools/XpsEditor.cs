@@ -79,6 +79,7 @@ namespace Std.XpsTools
 		private static readonly AnnotationData[] EmptyAnnotations = Array.Empty<AnnotationData>();
 		private const string AnnotationCanvasName = "_Annotations_";
 		private const string ContentTypesPartName = "[Content_Types].xml";
+		private const string FixedRepresentationType = "http://schemas.microsoft.com/xps/2005/06/fixedrepresentation";
 		private const string RequiredResourceType = "http://schemas.microsoft.com/xps/2005/06/required-resource";
 		private const string FontContentType = "application/vnd.ms-opentype";
 		private static readonly string[] FontExtensions = { ".ttf", ".otf", ".ttc", ".odttf" };
@@ -307,7 +308,7 @@ namespace Std.XpsTools
 
 			if (element.Name == XpsNamespace + "Glyphs")
 			{
-				var text = element.Attribute("UnicodeString")?.Value ?? string.Empty;
+				var text = UnescapeUnicodeString(element.Attribute("UnicodeString")?.Value ?? string.Empty);
 				var originX = ParseDouble(element.Attribute("OriginX")?.Value);
 				var originY = ParseDouble(element.Attribute("OriginY")?.Value);
 				var origin = currentTransform.Transform(new Point(originX, originY));
@@ -457,7 +458,7 @@ namespace Std.XpsTools
 			double fontSize)
 		{
 			var glyph = new XElement(XpsNamespace + "Glyphs",
-				new XAttribute("UnicodeString", annotation.Annotation.Text ?? string.Empty),
+				new XAttribute("UnicodeString", EscapeUnicodeString(annotation.Annotation.Text ?? string.Empty)),
 				new XAttribute("OriginX", FormatDouble(position.X)),
 				new XAttribute("OriginY", FormatDouble(position.Y)),
 				new XAttribute("FontRenderingEmSize", FormatDouble(fontSize)),
@@ -657,13 +658,26 @@ namespace Std.XpsTools
 			updatedParts[entry.FullName] = SaveXml(doc, original);
 		}
 
+		/// <summary>
+		/// The package relationships identify the main part, whose name is up to the producer.
+		/// </summary>
+		private static string GetFixedDocumentSequencePath(ZipArchive archive)
+		{
+			var relsEntry = FindEntry(archive, "_rels/.rels");
+			var target = relsEntry == null
+				? null
+				: LoadXml(ReadEntry(relsEntry)).Root!.Elements(RelationshipsNamespace + "Relationship")
+					.FirstOrDefault(r => r.Attribute("Type")?.Value == FixedRepresentationType)
+					?.Attribute("Target")?.Value;
+
+			return string.IsNullOrWhiteSpace(target) ? "FixedDocSeq.fdseq" : ResolvePartName(string.Empty, target);
+		}
+
 		private static List<PageInfo> GetPages(ZipArchive archive)
 		{
-			var fixedDocSeqEntry = FindEntry(archive, "FixedDocSeq.fdseq");
-			if (fixedDocSeqEntry == null)
-			{
-				throw new InvalidOperationException("FixedDocSeq.fdseq was not found in the XPS package.");
-			}
+			var fixedDocSeqPath = GetFixedDocumentSequencePath(archive);
+			var fixedDocSeqEntry = FindEntry(archive, fixedDocSeqPath) ??
+				throw new InvalidOperationException($"{fixedDocSeqPath} was not found in the XPS package.");
 
 			using var seqStream = fixedDocSeqEntry.Open();
 			var seqDoc = XDocument.Load(seqStream, LoadOptions.PreserveWhitespace);
@@ -780,6 +794,17 @@ namespace Std.XpsTools
 				doc.Save(writer);
 			}
 			return stream.ToArray();
+		}
+
+		//a leading '{' would start a markup extension, so XPS requires a "{}" prefix before it
+		private static string EscapeUnicodeString(string text)
+		{
+			return text.StartsWith('{') ? "{}" + text : text;
+		}
+
+		private static string UnescapeUnicodeString(string value)
+		{
+			return value.StartsWith("{}", StringComparison.Ordinal) ? value.Substring(2) : value;
 		}
 
 		private static string FormatDouble(double value)

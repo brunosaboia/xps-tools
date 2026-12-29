@@ -54,6 +54,43 @@ namespace XpsTools.Tests
 			Assert.Equal(1, new XpsEditor([Absolute("test")]).ApplyAnnotations(Source, Output));
 		}
 
+		[Theory]
+		[InlineData("/FixedDocumentSequence.fdseq")]
+		[InlineData("Main/Sequence.fdseq")]
+		public void FindsTheMainPartThroughThePackageRelationships(string sequence)
+		{
+			CreatePackage(NameGlyphs, sequence: sequence);
+
+			Assert.Equal(1, new XpsEditor([Absolute("test")]).ApplyAnnotations(Source, Output));
+		}
+
+		[Theory]
+		[InlineData("{total}", "{}{total}")]
+		[InlineData("{}", "{}{}")]
+		[InlineData("a {b}", "a {b}")]
+		public void EscapesLeadingBraces(string text, string expected)
+		{
+			CreatePackage(NameGlyphs);
+
+			new XpsEditor([Absolute(text)]).ApplyAnnotations(Source, Output);
+
+			Assert.Equal(expected, Assert.Single(Added(Page1)).Attribute("UnicodeString")!.Value);
+		}
+
+		[Fact]
+		public void MatchesLabelsWithEscapedBraces()
+		{
+			CreatePackage(NameGlyphs.Replace("Name", "{}{total}"));
+			var annotation = new Annotation
+			{
+				PositionMethod = PositioningMethod.LabelRelative,
+				AnchorLabel = "{total}",
+				Text = "test"
+			};
+
+			Assert.Equal(1, new XpsEditor([annotation]).ApplyAnnotations(Source, Output));
+		}
+
 		[Fact]
 		public void MissingDocumentIsReportedAndExistingOutputIsKept()
 		{
@@ -207,11 +244,18 @@ namespace XpsTools.Tests
 			string body,
 			string document = "/Documents/1/FixedDoc.fdoc",
 			string page = "Pages/1.fpage",
+			string? sequence = null,
 			Dictionary<string, byte[]>? fonts = null)
 		{
 			using var archive = ZipFile.Open(Source, ZipArchiveMode.Create);
 			Write("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>");
-			Write("FixedDocSeq.fdseq", $"<FixedDocumentSequence xmlns=\"{Xps}\"><DocumentReference Source=\"{document}\"/></FixedDocumentSequence>");
+			if (sequence != null)
+			{
+				Write("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+					"<Relationship Id=\"R1\" Type=\"http://schemas.microsoft.com/xps/2005/06/fixedrepresentation\" " +
+					$"Target=\"{sequence}\"/></Relationships>");
+			}
+			Write(sequence?.TrimStart('/') ?? "FixedDocSeq.fdseq", $"<FixedDocumentSequence xmlns=\"{Xps}\"><DocumentReference Source=\"{document}\"/></FixedDocumentSequence>");
 			Write("Documents/1/FixedDoc.fdoc", $"<FixedDocument xmlns=\"{Xps}\"><PageContent Source=\"{page}\"/></FixedDocument>");
 			Write(Page1, $"<FixedPage xmlns=\"{Xps}\">{body}</FixedPage>");
 			foreach (var font in fonts ?? [])
